@@ -1,0 +1,261 @@
+# NowTempMail -- provision a disposable inbox for a CI job.
+#
+# A composite action wrapping the published `nowtempmail` CLI. Three shapes were
+# possible and this is the least surprising of them:
+#
+#   JS action (using: node20) is fastest at runtime, but needs a bundled
+#   dist/index.js COMMITTED to the repo. This repo is mirrored from a private
+#   monorepo by `git archive`, which ships tracked files precisely so untracked
+#   build output cannot leak. Committing a bundle inverts that property.
+#
+#   Docker action costs 20-40s of image pull per step, on every job, forever.
+#   Unjustifiable for a wrapper.
+#
+#   Composite, this one, runs `npx nowtempmail@<pinned>`. Nothing to bundle,
+#   nothing to pull, and one version string to keep in step. It costs ~5-10s of
+#   npx cold start, which is noise next to a step that then waits up to two
+#   minutes for mail. If that ever matters, actions/setup-node with a cache and
+#   a prebuilt tarball are both drop-in.
+#
+# The CLI version is PINNED, not a range. `@v1` of an action must be
+# reproducible: resolving `nowtempmail@latest` at runtime means a workflow that
+# passed yesterday can fail today because the SDK released overnight.
+
+name: "NowTempMail Inbox"
+description: "Create a disposable email inbox for your CI job, and optionally wait for the verification code sent to it."
+author: "NowTempMail"
+
+branding:
+  icon: "mail"
+  color: "blue"
+
+inputs:
+  api-key:
+    description: "Your NowTempMail API key. Use a secret. Get one at https://nowtempmail.com/developers"
+    required: true
+  address:
+    description: "Ask for a specific local part instead of a random one. Requires a paid plan."
+    required: false
+  domain:
+    description: "Pick a domain. Run the CLI's `domains` command to see the live set. Never plan-gated."
+    required: false
+  ttl-seconds:
+    description: >-
+      Mailbox lifetime in seconds, 300 to your plan's maximum. Defaults to one
+      hour rather than the API's 24, because a CI job finishes in minutes and a
+      24h mailbox keeps a live, reachable address in existence long after the
+      run that made it.
+    required: false
+    default: "3600"
+  wait-for-code:
+    description: "Create the inbox and wait for a verification code in one step."
+    required: false
+    default: "false"
+  from:
+    description: "Only consider mail whose From header contains this. Used with wait-for-code."
+    required: false
+  subject:
+    description: "Only consider mail whose Subject contains this. Used with wait-for-code."
+    required: false
+  timeout-seconds:
+    description: "How long wait-for-code waits before giving up."
+    required: false
+    default: "60"
+  mask-code:
+    description: >-
+      Register the verification code as a secret so it is scrubbed from the log.
+      Leave this on unless you are actively debugging: an Actions log on a public
+      repository is world-readable and indexed.
+    required: false
+    default: "true"
+  base-url:
+    description: "Override the API host. For staging environments."
+    required: false
+  cli-version:
+    description: "Override the pinned CLI version. Off the supported path."
+    required: false
+    default: "0.1.4"
+
+outputs:
+  address:
+    description: "The full email address. Not masked -- you need it in the log to debug anything, and it is useless without the key."
+    value: ${{ steps.provision.outputs.address }}
+  domain:
+    description: "The domain half of the address."
+    value: ${{ steps.provision.outputs.domain }}
+  expires-at:
+    description: "ISO 8601 timestamp at which the mailbox stops receiving."
+    value: ${{ steps.provision.outputs.expires-at }}
+  mailboxes-remaining-today:
+    description: >-
+      Daily quota left after this call. Creation is the only thing that spends
+      quota and deleting a mailbox does NOT refund it, so a matrix that
+      provisions per leg burns through a day's budget fast. Provision once in a
+      setup job and pass this address between jobs.
+    value: ${{ steps.provision.outputs.mailboxes-remaining-today }}
+  code:
+    description: "The verification code, when wait-for-code was set. Masked in the log by default."
+    value: ${{ steps.provision.outputs.code }}
+
+runs:
+  using: composite
+  steps:
+    # Hosted runners all ship Node. Self-hosted ones may not, and `npx: command
+    # not found` names neither the problem nor the fix.
+    - name: Check for Node
+      shell: bash
+      run: |
+        if ! command -v node >/dev/null 2>&1; then
+          echo "::error title=Node is not installed::The NowTempMail action runs the nowtempmail CLI with npx, which needs Node. GitHub-hosted runners have it already; on a self-hosted runner, add a step: uses: actions/setup-node@v5 with node-version: 20"
+          exit 1
+        fi
+
+    # The single most common way an action taking a secret fails, and it is
+    # silent and confusing without the explanation.
+    - name: Check the API key is present
+      shell: bash
+      env:
+        NTM_API_KEY: ${{ inputs.api-key }}
+      run: |
+        if [ -z "${NTM_API_KEY}" ]; then
+          echo "::error title=NTM_API_KEY is empty::No API key reached this step. If this run is a pull_request from a fork, GitHub does not expose repository secrets to it -- that is by design and it is the usual cause. Either use pull_request_target deliberately, or gate this job on: if: github.event.pull_request.head.repo.full_name == github.repository. Get a key at https://nowtempmail.com/developers"
+          exit 1
+        fi
+
+    - name: Provision the inbox
+      id: provision
+      shell: bash
+      env:
+        # The key reaches the CLI through the environment, never argv: argv is
+        # visible in process listings on a shared runner. The CLI reads no other
+        # credential source and writes no config file.
+        NTM_API_KEY: ${{ inputs.api-key }}
+        NTM_BASE_URL: ${{ inputs.base-url }}
+        # Channel attribution. Without it, traffic from this action is
+        # indistinguishable from a human at a prompt and there is no way to tell
+        # whether the Marketplace listing brought anyone.
+        NTM_USER_AGENT_SUFFIX: "nowtempmail-action/1.0.0"
+        CLI_VERSION: ${{ inputs.cli-version }}
+        IN_ADDRESS: ${{ inputs.address }}
+        IN_DOMAIN: ${{ inputs.domain }}
+        IN_TTL: ${{ inputs.ttl-seconds }}
+        IN_WAIT: ${{ inputs.wait-for-code }}
+        IN_FROM: ${{ inputs.from }}
+        IN_SUBJECT: ${{ inputs.subject }}
+        IN_TIMEOUT: ${{ inputs.timeout-seconds }}
+        IN_MASK: ${{ inputs.mask-code }}
+      run: |
+        # SC2154: address, domain, expires, remaining and code are assigned by
+        # the file sourced further down. shellcheck cannot see through a source
+        # of a runtime-generated path, so it reports every use as unset. File
+        # scope, because a directive only covers the command that follows it and
+        # the uses are a dozen lines from the source.
+        # shellcheck disable=SC2154
+        #
+        # No `set -e`. Every failure below is handled explicitly, because the
+        # whole value of this step is turning the CLI's four exit codes into
+        # four different messages -- and errexit would abort before any of them
+        # could be written.
+        set -uo pipefail
+
+        args=(new --json --ttl "${IN_TTL}")
+        if [ -n "${IN_ADDRESS}" ]; then args+=(--address "${IN_ADDRESS}"); fi
+        if [ -n "${IN_DOMAIN}" ]; then args+=(--domain "${IN_DOMAIN}"); fi
+        if [ "${IN_WAIT}" = "true" ]; then
+          args+=(--wait-code --wait "${IN_TIMEOUT}")
+          if [ -n "${IN_FROM}" ]; then args+=(--from "${IN_FROM}"); fi
+          if [ -n "${IN_SUBJECT}" ]; then args+=(--subject "${IN_SUBJECT}"); fi
+        fi
+
+        # stdout is data, stderr is human -- the CLI's documented contract, so
+        # they are captured separately rather than merged.
+        err_file="$(mktemp)"
+        out="$(npx --yes "nowtempmail@${CLI_VERSION}" "${args[@]}" 2>"${err_file}")"
+        status=$?
+        err="$(cat "${err_file}")"
+        rm -f "${err_file}"
+
+        # Exit 4 is a wait that elapsed, not a crash. Without this mapping the
+        # whole failure is "Process completed with exit code 4", which tells
+        # nobody anything -- and distinguishing these is most of what this
+        # action provides over a plain `run:` step.
+        if [ $status -eq 4 ]; then
+          echo "::error title=No verification code arrived::The wait ran to completion at ${IN_TIMEOUT}s and the mailbox exists, so this usually means the application under test did not send the mail. ${err}"
+          exit 1
+        fi
+        if [ $status -eq 2 ]; then
+          echo "::error title=API key rejected::${err} If this is a fork pull_request, repository secrets are not exposed to it."
+          exit 1
+        fi
+        if [ $status -ne 0 ]; then
+          # The CLI's own stderr already names the problem code and the request
+          # id, and the request id is what support asks for.
+          echo "::error title=NowTempMail failed::${err}"
+          exit 1
+        fi
+
+        # One node invocation writes shell assignments to a file, which is then
+        # sourced. Node is already a prerequisite here, so this needs no jq --
+        # not on every runner image, and a second thing to check for.
+        #
+        # SINGLE quotes, with ' escaped as '\'', and NOT `eval` on JSON.
+        # Every value here comes from the API, and a shell double-quoted string
+        # still expands $, `` and \ -- so an address or subject containing a `$`
+        # would be interpolated, and a crafted one could do worse. A
+        # single-quoted string expands nothing at all, which makes the escaping
+        # below the whole security property of this step.
+        vars_file="$(mktemp)"
+        NTM_JSON="${out}" NTM_VARS="${vars_file}" node -e '
+          const fs = require("fs");
+          const j = JSON.parse(process.env.NTM_JSON);
+          const q = j.quota || {};
+          // String.fromCharCode(39) rather than a literal quote: this whole
+          // program is already inside shell single quotes, so a literal one
+          // would terminate it.
+          const Q = String.fromCharCode(39);
+          const sq = (v) => Q + String(v ?? "").split(Q).join(Q + "\\" + Q + Q) + Q;
+          fs.writeFileSync(process.env.NTM_VARS, [
+            "address=" + sq(j.address),
+            "domain=" + sq(j.domain),
+            "expires=" + sq(j.expiresAt),
+            "remaining=" + sq(q.mailboxesRemainingToday),
+            "code=" + sq(j.code),
+            "",
+          ].join("\n"));
+        '
+        # shellcheck disable=SC1090  # a mktemp path cannot be followed at lint time
+        . "${vars_file}"
+        rm -f "${vars_file}"
+
+        # add-mask BEFORE the value is written anywhere, or it is already in the
+        # log by the time masking starts.
+        if [ -n "${code}" ] && [ "${IN_MASK}" = "true" ]; then
+          echo "::add-mask::${code}"
+        fi
+
+        {
+          echo "address=${address}"
+          echo "domain=${domain}"
+          echo "expires-at=${expires}"
+          echo "mailboxes-remaining-today=${remaining}"
+          echo "code=${code}"
+        } >> "$GITHUB_OUTPUT"
+
+        if [ -n "${remaining}" ] && [ "${remaining}" -lt 5 ] 2>/dev/null; then
+          echo "::warning title=Daily mailbox quota is nearly spent::${remaining} left today. Creating a mailbox is the only thing that spends quota and deleting one does not refund it, so a matrix that provisions per leg burns a day's budget in a few runs. Provision once in a setup job and pass the address between jobs."
+        fi
+
+        # The run page is readable by anyone with repo access, exactly like a
+        # test artifact. The address and quota belong here; the code does not.
+        {
+          echo "### NowTempMail inbox"
+          echo ""
+          echo "| | |"
+          echo "|---|---|"
+          echo "| Address | \`${address}\` |"
+          echo "| Expires | ${expires} |"
+          echo "| Mailboxes left today | ${remaining:-unknown} |"
+          if [ -n "${code}" ]; then
+            echo "| Verification code | received (hidden) |"
+          fi
+        } >> "$GITHUB_STEP_SUMMARY"

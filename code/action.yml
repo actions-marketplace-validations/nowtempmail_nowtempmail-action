@@ -1,0 +1,136 @@
+# NowTempMail -- wait for a verification code on an address you already have.
+#
+# Separate from the root action because the interesting case puts a deploy or a
+# test run BETWEEN provisioning the address and waiting for what it triggered:
+#
+#   - uses: nowtempmail/nowtempmail-action@v1
+#     id: inbox
+#   - run: ./deploy-and-sign-up.sh ${{ steps.inbox.outputs.address }}
+#   - uses: nowtempmail/nowtempmail-action/code@v1
+#     with:
+#       address: ${{ steps.inbox.outputs.address }}
+#
+# Set `wait-for-code: true` on the root action instead when nothing needs to
+# happen in between.
+#
+# Only a repository's ROOT action.yml can be listed on the Marketplace, so this
+# one is reached by path. That is the documented convention, not a workaround.
+
+name: "NowTempMail Wait For Code"
+description: "Wait for a verification code to arrive at a NowTempMail address and return just the code."
+author: "NowTempMail"
+
+branding:
+  icon: "key"
+  color: "blue"
+
+inputs:
+  api-key:
+    description: "Your NowTempMail API key. Use a secret."
+    required: true
+  address:
+    description: "The address to watch, as returned by the provisioning action."
+    required: true
+  from:
+    description: "Only consider mail whose From header contains this. Use it when two steps expect mail close together."
+    required: false
+  subject:
+    description: "Only consider mail whose Subject contains this."
+    required: false
+  timeout-seconds:
+    description: "How long to wait before giving up."
+    required: false
+    default: "60"
+  mask-code:
+    description: >-
+      Register the code as a secret so it is scrubbed from the log. Leave this on
+      unless actively debugging: an Actions log on a public repository is
+      world-readable and indexed.
+    required: false
+    default: "true"
+  base-url:
+    description: "Override the API host. For staging environments."
+    required: false
+  cli-version:
+    description: "Override the pinned CLI version. Off the supported path."
+    required: false
+    default: "0.1.4"
+
+outputs:
+  code:
+    description: "The verification code. Masked in the log by default."
+    value: ${{ steps.wait.outputs.code }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check for Node
+      shell: bash
+      run: |
+        if ! command -v node >/dev/null 2>&1; then
+          echo "::error title=Node is not installed::The NowTempMail action runs the nowtempmail CLI with npx, which needs Node. GitHub-hosted runners have it already; on a self-hosted runner, add a step: uses: actions/setup-node@v5 with node-version: 20"
+          exit 1
+        fi
+
+    - name: Check the API key is present
+      shell: bash
+      env:
+        NTM_API_KEY: ${{ inputs.api-key }}
+      run: |
+        if [ -z "${NTM_API_KEY}" ]; then
+          echo "::error title=NTM_API_KEY is empty::No API key reached this step. If this run is a pull_request from a fork, GitHub does not expose repository secrets to it -- that is by design and it is the usual cause. Either use pull_request_target deliberately, or gate this job on: if: github.event.pull_request.head.repo.full_name == github.repository. Get a key at https://nowtempmail.com/developers"
+          exit 1
+        fi
+
+    - name: Wait for the code
+      id: wait
+      shell: bash
+      env:
+        NTM_API_KEY: ${{ inputs.api-key }}
+        NTM_BASE_URL: ${{ inputs.base-url }}
+        NTM_USER_AGENT_SUFFIX: "nowtempmail-action/1.0.0"
+        CLI_VERSION: ${{ inputs.cli-version }}
+        IN_ADDRESS: ${{ inputs.address }}
+        IN_FROM: ${{ inputs.from }}
+        IN_SUBJECT: ${{ inputs.subject }}
+        IN_TIMEOUT: ${{ inputs.timeout-seconds }}
+        IN_MASK: ${{ inputs.mask-code }}
+      run: |
+        # No `set -e`: see the note in the root action. Exit codes are handled
+        # explicitly because turning them into distinct messages is the point.
+        set -uo pipefail
+
+        args=(code "${IN_ADDRESS}" --wait "${IN_TIMEOUT}")
+        if [ -n "${IN_FROM}" ]; then args+=(--from "${IN_FROM}"); fi
+        if [ -n "${IN_SUBJECT}" ]; then args+=(--subject "${IN_SUBJECT}"); fi
+
+        # `code` puts the bare code on stdout and nothing else, which is what
+        # makes this capture safe.
+        err_file="$(mktemp)"
+        code="$(npx --yes "nowtempmail@${CLI_VERSION}" "${args[@]}" 2>"${err_file}")"
+        status=$?
+        err="$(cat "${err_file}")"
+        rm -f "${err_file}"
+
+        if [ $status -eq 4 ]; then
+          echo "::error title=No verification code arrived::Waited ${IN_TIMEOUT}s at ${IN_ADDRESS} and the wait ran to completion, so the mailbox exists and is readable. This usually means the application under test did not send the mail. ${err}"
+          exit 1
+        fi
+        if [ $status -eq 2 ]; then
+          echo "::error title=API key rejected::${err} If this is a fork pull_request, repository secrets are not exposed to it."
+          exit 1
+        fi
+        if [ $status -ne 0 ]; then
+          echo "::error title=NowTempMail failed::${err}"
+          exit 1
+        fi
+
+        # Mask BEFORE the value is written anywhere, or it is already in the log.
+        if [ "${IN_MASK}" = "true" ]; then
+          echo "::add-mask::${code}"
+        fi
+        echo "code=${code}" >> "$GITHUB_OUTPUT"
+
+        # The address, not the code: the run page is readable by anyone with
+        # repo access.
+        echo "Verification code received at \`${IN_ADDRESS}\`." >> "$GITHUB_STEP_SUMMARY"
